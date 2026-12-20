@@ -15,7 +15,12 @@
  *
  * Inline markup in block text: **bold** and [label](https://...). Values that come from
  * users (names, ideas) go through v() so they can never add markup or links.
+ *
+ * Templates written in the admin rich-text editor (body starting with <!--rich-->) are
+ * HTML instead; _email-rich.js rebuilds them from an allowlist with email-safe inline styles.
  */
+
+const { isRichBody, renderRich } = require('./_email-rich.js');
 
 const SITE_ORIGIN = 'https://www.revencast.com';
 const FROM_ADDRESS = 'Revencast Team <hello@revencast.com>';
@@ -98,6 +103,7 @@ function blocksFromPlainText(raw, fill) {
 
 function blockHtml(block) {
   const p = `margin:0 0 16px;`;
+  if (block.type === 'html') return block.html; // already sanitised by renderRich()
   if (block.type === 'list') {
     return `<ul style="margin:0 0 16px;padding-left:22px;">${block.items.map((item) => `<li style="margin:0 0 6px;">${renderInline(item, 'html')}</li>`).join('')}</ul>`;
   }
@@ -108,6 +114,7 @@ function blockHtml(block) {
 }
 
 function blockText(block) {
+  if (block.type === 'html') return block.text;
   if (block.type === 'list') return block.items.map((item) => `- ${renderInline(item, 'text')}`).join('\n');
   if (block.type === 'link') return `${block.label}:\n${block.url}`;
   return renderInline(block.text, 'text');
@@ -387,9 +394,16 @@ function renderCustomEmail(tpl = {}, options = {}) {
   const track = (url) => (isSiteUrl(url) ? link(url) : url);
   const subject = fillPlaceholders(String(options.subject || '').trim() || tpl.subject || '', r).replace(/\s+/g, ' ').trim();
 
-  // Links are tagged before placeholders are filled, so user values can never become links.
-  const tagged = String(tpl.body || '').replace(/\]\((https:\/\/[^\s)]+)\)/g, (_, url) => `](${track(url)})`);
-  const blocks = blocksFromPlainText(tagged, (text) => fillPlaceholders(text, r, v));
+  let blocks;
+  if (isRichBody(tpl.body)) {
+    // Rich editor HTML: rebuilt from an allowlist; placeholders are filled in text only, then escaped.
+    const rich = renderRich(tpl.body, { fill: (text) => fillPlaceholders(text, r), track });
+    blocks = rich.html.trim() ? [{ type: 'html', html: rich.html, text: rich.text }] : [];
+  } else {
+    // Links are tagged before placeholders are filled, so user values can never become links.
+    const tagged = String(tpl.body || '').replace(/\]\((https:\/\/[^\s)]+)\)/g, (_, url) => `](${track(url)})`);
+    blocks = blocksFromPlainText(tagged, (text) => fillPlaceholders(text, r, v));
+  }
 
   const { html, text } = renderMessage({
     title: subject,

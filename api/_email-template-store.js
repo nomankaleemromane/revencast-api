@@ -19,6 +19,7 @@ const {
   TEMPLATES,
 } = require('./_email-templates.js');
 const { sendMarketing } = require('./_email-send.js');
+const { isRichBody, renderRich } = require('./_email-rich.js');
 
 class ActionError extends Error {
   constructor(message, status = 400) {
@@ -47,6 +48,17 @@ function cleanText(value, max, { multiline = false } = {}) {
   return s.trim().slice(0, max);
 }
 
+/** Plain-text bodies are cut to the limit; rich (HTML) bodies are refused instead, since cutting HTML breaks it. */
+function cleanBody(value) {
+  const raw = String(value ?? '');
+  if (!isRichBody(raw)) return cleanText(raw, LIMITS.body, { multiline: true });
+  const s = raw.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim();
+  if (s.length > LIMITS.body) {
+    throw new ActionError(`The email is too long to save (${s.length.toLocaleString()} of ${LIMITS.body.toLocaleString()} characters of HTML). Shorten it or simplify the HTML blocks.`);
+  }
+  return s;
+}
+
 /** Validates editor fields; returns a clean object with only known columns. */
 function cleanFields(input = {}) {
   const out = {
@@ -54,19 +66,20 @@ function cleanFields(input = {}) {
     description: cleanText(input.description, LIMITS.description),
     subject: cleanText(input.subject, LIMITS.subject),
     preheader: cleanText(input.preheader, LIMITS.preheader),
-    body: cleanText(input.body, LIMITS.body, { multiline: true }),
+    body: cleanBody(input.body),
     reason: cleanText(input.reason, LIMITS.reason),
     campaign: slugify(input.campaign || input.name, ''),
   };
   if (!out.name) throw new ActionError('Give the template a name.');
-  const badLink = out.body.match(/\]\((?!https:\/\/)([^)]*)\)/);
+  const badLink = isRichBody(out.body) ? null : out.body.match(/\]\((?!https:\/\/)([^)]*)\)/);
   if (badLink) throw new ActionError(`Links must start with https:// (found "${badLink[1].slice(0, 60)}").`);
   return out;
 }
 
 function forPublish(t) {
   if (!t.subject) throw new ActionError('Add a subject line before publishing.');
-  if (!t.body || t.body.replace(/\s+/g, ' ').trim().length < 20) throw new ActionError('Write the email before publishing.');
+  const words = isRichBody(t.body) ? renderRich(t.body).text : t.body;
+  if (!words || words.replace(/\s+/g, ' ').trim().length < 20) throw new ActionError('Write the email before publishing.');
 }
 
 async function getTemplate(id) {
