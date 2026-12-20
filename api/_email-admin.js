@@ -10,12 +10,14 @@ const contacts = require('./_email-contacts.js');
 const spamCheck = require('./_email-spam-check.js');
 const templateStore = require('./_email-template-store.js');
 const campaigns = require('./_email-campaigns.js');
+const campaignStats = require('./_email-campaign-stats.js');
 
 const ACTIONS = {
   ...contacts.ACTIONS,
   ...spamCheck.ACTIONS,
   ...templateStore.ACTIONS,
   ...campaigns.ACTIONS,
+  ...campaignStats.ACTIONS,
 };
 
 const EMAIL_ADMIN_ACTIONS = new Set(Object.keys(ACTIONS));
