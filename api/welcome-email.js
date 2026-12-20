@@ -1,7 +1,20 @@
 'use strict';
 
 const crypto = require('crypto');
-const { renderEmail, listTemplates, parseTemplateKey } = require('./_email-templates.js');
+const { renderEmail, listTemplates, parseTemplateKey, FROM_ADDRESS, REPLY_TO, SITE_ORIGIN } = require('./_email-templates.js');
+const {
+  normaliseEmail,
+  verifyUnsubscribeToken,
+  buildUnsubscribe,
+  fetchSuppressedEmails,
+  setContactStatus,
+  resubscribeContact,
+  findSendByTrackingId,
+  insertEvent,
+  readRawBody,
+  verifyWebhookSignature,
+  handleResendEvent
+} = require('./_email-compliance.js');
 
 function getEnv(name) {
   return String(process.env[name] || '').trim();
@@ -26,26 +39,11 @@ async function parseJsonSafe(response) {
   }
 }
 
-function escapeHtml(value) {
-  return String(value || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function getFirstName(name, email) {
-  const cleanName = String(name || '').trim();
-  if (cleanName) return cleanName.split(/\s+/)[0];
-  const local = String(email || '').split('@')[0];
-  return local || 'there';
-}
-
+// The API's own origin, used for the one-click unsubscribe URL in the List-Unsubscribe header.
 function getOrigin(req) {
   const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
   const proto = String(req.headers['x-forwarded-proto'] || 'https').trim();
-  return host ? `${proto}://${host}` : 'https://www.revencast.com';
+  return host ? `${proto}://${host}` : 'https://revencast-api.vercel.app';
 }
 
 function buildTrackingId() {
@@ -53,22 +51,12 @@ function buildTrackingId() {
   return `${Date.now()}-${crypto.randomBytes(12).toString('hex')}`;
 }
 
-// Click and open tracking run through this API; link destinations always point at the website
-// (templates build them on www.revencast.com, not on this API's host).
-function buildTracking(req, trackingId) {
-  const origin = getOrigin(req).replace(/\/+$/, '');
-  const wrap = (destination) => {
-    const click = new URL('/api/welcome-email', origin);
-    click.searchParams.set('e', 'click');
-    click.searchParams.set('t', trackingId);
-    click.searchParams.set('u', destination);
-    return click.toString();
-  };
-  const open = new URL('/api/welcome-email', origin);
-  open.searchParams.set('e', 'open');
-  open.searchParams.set('t', trackingId);
-  return { wrap, openPixelUrl: open.toString() };
-}
+/*
+ * Links in emails now go straight to www.revencast.com (no redirect through this API and no
+ * open pixel): links on a different domain from the sender are a strong spam signal.
+ * The website reports the visit itself (src/lib/emailTracking.js) with a GET ...&b=1 beacon,
+ * and the email_tracking_id in the link still carries purchase attribution to checkout.
+ */
 
 async function insertTrackingSend(row) {
   const SUPABASE_URL = getEnv('SUPABASE_URL');
@@ -174,6 +162,13 @@ async function handleTrackingRequest(req, res) {
     }
   }
 
+  // Beacon from the website when someone lands from an email link (no redirect, no body).
+  if (String(req.query?.b || '') === '1') {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(204).end();
+  }
+
+  // Older emails still link through here; keep redirecting them to the website.
   if (eventType === 'click') {
     res.statusCode = 302;
     res.setHeader('Location', targetUrl);
@@ -187,73 +182,82 @@ async function handleTrackingRequest(req, res) {
   return res.status(200).end(gif);
 }
 
-function buildWelcomeEmailHtml({ name, email }) {
-  const firstName = escapeHtml(getFirstName(name, email));
-  return `
-    <div style="margin:0;padding:0;background:#0f1215;color:#f0f0f0;font-family:'Segoe UI',Arial,sans-serif;">
-      <div style="display:none;max-height:0;overflow:hidden;opacity:0;">Your Revencast account is ready — run your first market validation simulation.</div>
-      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#0f1215;padding:34px 16px;">
-        <tr>
-          <td align="center">
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:640px;background:#1a1e24;border:1px solid rgba(94,211,243,.24);border-radius:20px;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.45),0 0 0 1px rgba(94,211,243,.05);">
-              <tr>
-                <td style="height:4px;background:linear-gradient(90deg,#5ed3f3,#1675a9,#5ed3f3);"></td>
-              </tr>
-              <tr>
-                <td style="padding:36px 36px 26px;background:radial-gradient(circle at 15% 0%,rgba(94,211,243,.20),transparent 55%),linear-gradient(135deg,rgba(94,211,243,.14),rgba(22,117,169,.08));border-bottom:1px solid rgba(255,255,255,.06);">
-                  <img src="https://www.revencast.com/logo/rbg.png" alt="Revencast" style="height:28px;width:auto;border:0;display:block;" />
-                  <h1 style="margin:18px 0 0;font-size:30px;line-height:1.25;color:#ffffff;font-weight:800;letter-spacing:-.01em;">Welcome, ${firstName}</h1>
-                  <p style="margin:12px 0 0;color:#b8c0c9;font-size:15px;line-height:1.75;max-width:480px;">Your Revencast account is ready. You can now validate product ideas with market signals, competitor context, pricing guidance, and execution-focused reports.</p>
-                </td>
-              </tr>
-              <tr>
-                <td style="padding:30px 36px 34px;">
-                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:separate;border-spacing:0 12px;">
-                    <tr>
-                      <td style="padding:18px 18px 18px 16px;background:rgba(255,255,255,.04);border:1px solid rgba(94,211,243,.16);border-radius:14px;">
-                        <table role="presentation" cellspacing="0" cellpadding="0">
-                          <tr>
-                            <td>
-                              <div style="color:#ffffff;font-weight:800;font-size:15px;">Run your first simulation</div>
-                              <div style="margin-top:6px;color:#b0b0b0;font-size:14px;line-height:1.6;">Describe your idea, choose a target country, and generate a structured market validation report.</div>
-                            </td>
-                          </tr>
-                        </table>
-                      </td>
-                    </tr>
-                    <tr>
-                      <td style="padding:18px 18px 18px 16px;background:rgba(255,255,255,.04);border:1px solid rgba(94,211,243,.16);border-radius:14px;">
-                        <table role="presentation" cellspacing="0" cellpadding="0">
-                          <tr>
-                            <td>
-                              <div style="color:#ffffff;font-weight:800;font-size:15px;">Read evidence-backed sections</div>
-                              <div style="margin-top:6px;color:#b0b0b0;font-size:14px;line-height:1.6;">Each report is organized around opportunity, positioning, pricing, financials, risks, and roadmap decisions.</div>
-                            </td>
-                          </tr>
-                        </table>
-                      </td>
-                    </tr>
-                  </table>
-                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:24px;">
-                    <tr>
-                      <td>
-                        <a href="https://revencast.com/simulation" style="display:inline-block;padding:14px 24px;border-radius:14px;background:linear-gradient(135deg,#5ed3f3,#1675a9);color:#0f1215;text-decoration:none;font-weight:900;font-size:15px;box-shadow:0 10px 24px rgba(94,211,243,.25);">Start a simulation &rarr;</a>
-                      </td>
-                    </tr>
-                  </table>
-                </td>
-              </tr>
-              <tr>
-                <td style="padding:20px 36px;border-top:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.02);color:#7f8b99;font-size:12px;line-height:1.6;">
-                  You are receiving this because an account was created for ${escapeHtml(email)}. Questions? Contact <a href="mailto:support@revencast.com" style="color:#5ed3f3;text-decoration:none;">support@revencast.com</a>.
-                </td>
-              </tr>
-            </table>
-          </td>
-        </tr>
-      </table>
-    </div>
-  `;
+/* ---------- unsubscribe ---------- */
+
+function tokenFrom(source) {
+  return {
+    m: String(source?.m || '').slice(0, 400),
+    s: String(source?.s || '').slice(0, 200),
+    t: parseTrackingId(source?.t)
+  };
+}
+
+async function logUnsubscribeEvent(trackingId, email) {
+  if (!trackingId) return;
+  const send = await findSendByTrackingId(trackingId);
+  if (send && String(send.email || '').toLowerCase() === email) {
+    await insertEvent({ tracking_id: trackingId, event_type: 'unsubscribed', firebase_uid: send.firebase_uid || null, email });
+  }
+}
+
+// Someone opened the List-Unsubscribe URL in a browser: show the website's page instead.
+function redirectToUnsubscribePage(req, res) {
+  const { m, s, t } = tokenFrom(req.query);
+  const page = new URL('/unsubscribe', SITE_ORIGIN);
+  if (m) page.searchParams.set('m', m);
+  if (s) page.searchParams.set('s', s);
+  if (t) page.searchParams.set('t', t);
+  res.statusCode = 302;
+  res.setHeader('Location', page.toString());
+  return res.end();
+}
+
+// RFC 8058 one-click unsubscribe: the mail app POSTs "List-Unsubscribe=One-Click" to the header URL.
+async function handleOneClickUnsubscribe(req, res) {
+  const { m, s, t } = tokenFrom(req.query);
+  const email = verifyUnsubscribeToken(m, s);
+  if (!email) return res.status(400).json({ error: 'Invalid unsubscribe link' });
+  const ok = await setContactStatus(email, 'unsubscribed', 'one_click');
+  if (!ok) return res.status(500).json({ error: 'Could not unsubscribe' });
+  await logUnsubscribeEvent(t, email);
+  return res.status(200).json({ ok: true });
+}
+
+// The website's /unsubscribe page (confirm button, then an undo button).
+async function handleUnsubscribePage(req, res, action) {
+  const { m, s, t } = tokenFrom(req.body);
+  const email = verifyUnsubscribeToken(m, s);
+  if (!email) return res.status(400).json({ error: 'This unsubscribe link is not valid. Reply to any of our emails and we will remove you by hand.' });
+  if (action === 'unsubscribe') {
+    const ok = await setContactStatus(email, 'unsubscribed', 'unsubscribe_page');
+    if (!ok) return res.status(500).json({ error: 'Could not unsubscribe right now. Please try again in a minute.' });
+    await logUnsubscribeEvent(t, email);
+    return res.status(200).json({ ok: true, status: 'unsubscribed' });
+  }
+  await resubscribeContact(email);
+  return res.status(200).json({ ok: true, status: 'subscribed' });
+}
+
+/* ---------- Resend webhooks (bounces, complaints, deliveries) ---------- */
+
+async function handleResendWebhook(req, res) {
+  const secret = getEnv('RESEND_WEBHOOK_SECRET');
+  if (!secret) return res.status(500).json({ error: 'Resend webhook is not configured' });
+  let rawBody = '';
+  try {
+    rawBody = await readRawBody(req);
+  } catch {
+    return res.status(400).json({ error: 'Could not read body' });
+  }
+  if (!verifyWebhookSignature(rawBody, req.headers, secret)) return res.status(401).json({ error: 'Invalid signature' });
+  let event;
+  try {
+    event = JSON.parse(rawBody);
+  } catch {
+    return res.status(400).json({ error: 'Invalid JSON' });
+  }
+  const result = await handleResendEvent(event);
+  return res.status(200).json({ ok: true, ...result });
 }
 
 async function handler(req, res) {
@@ -262,8 +266,19 @@ async function handler(req, res) {
 
   try {
     if (req.method === 'OPTIONS') return res.status(200).end();
-    if (req.method === 'GET') return handleTrackingRequest(req, res);
+    const isUnsubscribeUrl = String(req.query?.a || '') === 'unsubscribe';
+    if (req.method === 'GET') {
+      if (isUnsubscribeUrl) return redirectToUnsubscribePage(req, res);
+      return handleTrackingRequest(req, res);
+    }
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+
+    // Public routes (no sign-in): Resend webhooks, one-click unsubscribe, and the website's unsubscribe page.
+    // The webhook check must run before anything reads req.body, so the raw body is still available.
+    if (req.headers['svix-id']) return handleResendWebhook(req, res);
+    if (isUnsubscribeUrl) return handleOneClickUnsubscribe(req, res);
+    const publicAction = String(req.body?.action || '').trim();
+    if (publicAction === 'unsubscribe' || publicAction === 'resubscribe') return handleUnsubscribePage(req, res, publicAction);
 
     const auth = await authorizeRequest(req, res, {
       allowInternalSecret: false,
@@ -322,28 +337,52 @@ async function handler(req, res) {
         return res.status(400).json({ error: 'Cannot send to more than 50 recipients at once' });
       }
 
+      // Marketing email must carry a working unsubscribe link, so refuse to send without the signing secret.
+      if (!getEnv('EMAIL_UNSUBSCRIBE_SECRET')) {
+        return res.status(500).json({ error: 'EMAIL_UNSUBSCRIBE_SECRET is not configured, so unsubscribe links cannot be created. Nothing was sent.' });
+      }
+
       const errors = [];
+      const skipped = [];
       const seen = new Set();
-      const jobs = [];
+      const valid = [];
       for (const recipient of recipients) {
-        const email = String(recipient?.email || '').trim().toLowerCase();
-        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-          errors.push({ email, error: 'Missing or invalid email address' });
+        const raw = String(recipient?.email || '').trim().toLowerCase();
+        const email = normaliseEmail(raw);
+        if (!email) {
+          errors.push({ email: raw, error: 'Missing or invalid email address' });
           continue;
         }
         if (seen.has(email)) continue;
         seen.add(email);
+        valid.push({ recipient, email });
+      }
+
+      // Never email anyone who unsubscribed, bounced or marked us as spam.
+      let suppressed;
+      try {
+        suppressed = await fetchSuppressedEmails(valid.map((item) => item.email));
+      } catch (err) {
+        return res.status(500).json({ error: err?.message || 'Could not check unsubscribes. Nothing was sent.' });
+      }
+
+      const apiOrigin = getOrigin(req);
+      const jobs = [];
+      for (const { recipient, email } of valid) {
+        if (suppressed.has(email)) {
+          skipped.push({ email, reason: 'unsubscribed_or_bounced' });
+          continue;
+        }
         const trackingId = buildTrackingId();
-        const { wrap, openPixelUrl } = buildTracking(req, trackingId);
+        const unsubscribe = buildUnsubscribe({ apiOrigin, email, trackingId });
         const rendered = renderEmail(templateKey, {
           recipient: { ...recipient, email },
           subject: subject_line,
           customBody: custom_body,
           trackingId,
-          wrap,
-          openPixelUrl
+          unsubscribeUrl: unsubscribe.pageUrl
         });
-        jobs.push({ recipient, email, trackingId, rendered });
+        jobs.push({ recipient, email, trackingId, rendered, headers: unsubscribe.headers });
       }
 
       await Promise.all(jobs.map((job) => insertTrackingSend({
@@ -372,12 +411,13 @@ async function handler(req, res) {
               'User-Agent': 'Revencast/1.0'
             },
             body: JSON.stringify(jobs.map((job) => ({
-              from: 'Revencast Team <hello@revencast.com>',
+              from: FROM_ADDRESS,
               to: job.email,
-              reply_to: 'support@revencast.com',
+              reply_to: REPLY_TO,
               subject: job.rendered.subject,
               html: job.rendered.html,
-              text: job.rendered.text
+              text: job.rendered.text,
+              headers: job.headers
             })))
           });
           const payload = await parseJsonSafe(response);
@@ -411,8 +451,10 @@ async function handler(req, res) {
         template_key: templateKey,
         sent_count: results.length,
         error_count: errors.length,
+        skipped_count: skipped.length,
         results,
-        errors: errors.length > 0 ? errors : undefined
+        errors: errors.length > 0 ? errors : undefined,
+        skipped: skipped.length > 0 ? skipped : undefined
       });
     }
 
