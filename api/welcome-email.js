@@ -1,12 +1,8 @@
 'use strict';
 
-const crypto = require('crypto');
-const { renderEmail, listTemplates, parseTemplateKey, FROM_ADDRESS, REPLY_TO, SITE_ORIGIN } = require('./_email-templates.js');
+const { SITE_ORIGIN } = require('./_email-templates.js');
 const {
-  normaliseEmail,
   verifyUnsubscribeToken,
-  buildUnsubscribe,
-  fetchSuppressedEmails,
   setContactStatus,
   resubscribeContact,
   findSendByTrackingId,
@@ -47,46 +43,12 @@ function getOrigin(req) {
   return host ? `${proto}://${host}` : 'https://revencast-api.vercel.app';
 }
 
-function buildTrackingId() {
-  if (crypto.randomUUID) return crypto.randomUUID();
-  return `${Date.now()}-${crypto.randomBytes(12).toString('hex')}`;
-}
-
 /*
  * Links in emails now go straight to www.revencast.com (no redirect through this API and no
  * open pixel): links on a different domain from the sender are a strong spam signal.
  * The website reports the visit itself (src/lib/emailTracking.js) with a GET ...&b=1 beacon,
  * and the email_tracking_id in the link still carries purchase attribution to checkout.
  */
-
-async function insertTrackingSend(row) {
-  const SUPABASE_URL = getEnv('SUPABASE_URL');
-  const SUPABASE_SERVICE_ROLE_KEY = getEnv('SUPABASE_SERVICE_ROLE_KEY');
-  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return false;
-  try {
-    const response = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/reengagement_email_sends`, {
-      method: 'POST',
-      headers: supabaseHeaders(SUPABASE_SERVICE_ROLE_KEY, 'return=minimal'),
-      body: JSON.stringify(row)
-    });
-    return response.ok;
-  } catch {
-    return false;
-  }
-}
-
-async function updateTrackingSend(trackingId, updates) {
-  const SUPABASE_URL = getEnv('SUPABASE_URL');
-  const SUPABASE_SERVICE_ROLE_KEY = getEnv('SUPABASE_SERVICE_ROLE_KEY');
-  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !trackingId) return;
-  try {
-    await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/reengagement_email_sends?tracking_id=eq.${encodeURIComponent(trackingId)}`, {
-      method: 'PATCH',
-      headers: supabaseHeaders(SUPABASE_SERVICE_ROLE_KEY, 'return=minimal'),
-      body: JSON.stringify({ ...updates, updated_at: new Date().toISOString() })
-    });
-  } catch {}
-}
 
 async function insertTrackingEvent(row) {
   const SUPABASE_URL = getEnv('SUPABASE_URL');
@@ -303,8 +265,8 @@ async function handler(req, res) {
       return res.status(200).json({ ok: true, skipped: true, reason: 'Welcome email sending disabled on this endpoint' });
     }
 
-    // ─── Admin email templates (admin console "Templates" tab) ───
-    if (action === 'list_templates' || action === 'preview_template' || action === 'reengage' || EMAIL_ADMIN_ACTIONS.has(action)) {
+    // ─── Admin email tools (templates, editor, contacts, spam check): api/_email-admin.js ───
+    if (EMAIL_ADMIN_ACTIONS.has(action)) {
       const adminEmails = new Set([
         'nomanromane@gmail.com',
         'armaan2004ahmed@gmail.com',
@@ -314,154 +276,7 @@ async function handler(req, res) {
         return res.status(403).json({ error: 'Only admins can use email templates' });
       }
 
-      // Contacts, tags and the other email tools (api/_email-admin.js).
-      if (EMAIL_ADMIN_ACTIONS.has(action)) {
-        return handleEmailAdminAction(action, req.body || {}, res, auth, { apiOrigin: getOrigin(req), resendApiKey: RESEND_API_KEY });
-      }
-
-      if (action === 'list_templates') {
-        return res.status(200).json({ templates: listTemplates() });
-      }
-
-      // Renders the real email for the admin preview (nothing is sent or stored).
-      if (action === 'preview_template') {
-        const rendered = renderEmail(req.body?.template_key, {
-          recipient: req.body?.recipient || {},
-          subject: req.body?.subject_line,
-          customBody: req.body?.custom_body
-        });
-        return res.status(200).json({ template_key: rendered.key, subject: rendered.subject, html: rendered.html, text: rendered.text });
-      }
-
-      const { recipients, custom_body, subject_line } = req.body || {};
-      const templateKey = parseTemplateKey(req.body?.template_key);
-
-      if (!Array.isArray(recipients) || recipients.length === 0) {
-        return res.status(400).json({ error: 'recipients array is required with at least one recipient' });
-      }
-      if (recipients.length > 50) {
-        return res.status(400).json({ error: 'Cannot send to more than 50 recipients at once' });
-      }
-
-      // Marketing email must carry a working unsubscribe link, so refuse to send without the signing secret.
-      if (!getEnv('EMAIL_UNSUBSCRIBE_SECRET')) {
-        return res.status(500).json({ error: 'EMAIL_UNSUBSCRIBE_SECRET is not configured, so unsubscribe links cannot be created. Nothing was sent.' });
-      }
-
-      const errors = [];
-      const skipped = [];
-      const seen = new Set();
-      const valid = [];
-      for (const recipient of recipients) {
-        const raw = String(recipient?.email || '').trim().toLowerCase();
-        const email = normaliseEmail(raw);
-        if (!email) {
-          errors.push({ email: raw, error: 'Missing or invalid email address' });
-          continue;
-        }
-        if (seen.has(email)) continue;
-        seen.add(email);
-        valid.push({ recipient, email });
-      }
-
-      // Never email anyone who unsubscribed, bounced or marked us as spam.
-      let suppressed;
-      try {
-        suppressed = await fetchSuppressedEmails(valid.map((item) => item.email));
-      } catch (err) {
-        return res.status(500).json({ error: err?.message || 'Could not check unsubscribes. Nothing was sent.' });
-      }
-
-      const apiOrigin = getOrigin(req);
-      const jobs = [];
-      for (const { recipient, email } of valid) {
-        if (suppressed.has(email)) {
-          skipped.push({ email, reason: 'unsubscribed_or_bounced' });
-          continue;
-        }
-        const trackingId = buildTrackingId();
-        const unsubscribe = buildUnsubscribe({ apiOrigin, email, trackingId });
-        const rendered = renderEmail(templateKey, {
-          recipient: { ...recipient, email },
-          subject: subject_line,
-          customBody: custom_body,
-          trackingId,
-          unsubscribeUrl: unsubscribe.pageUrl
-        });
-        jobs.push({ recipient, email, trackingId, rendered, headers: unsubscribe.headers });
-      }
-
-      await Promise.all(jobs.map((job) => insertTrackingSend({
-        tracking_id: job.trackingId,
-        firebase_uid: String(job.recipient.firebase_uid || '').trim() || null,
-        email: job.email,
-        display_name: String(job.recipient.name || '').trim() || null,
-        idea_name: String(job.recipient.idea_name || '').trim() || null,
-        target_country: String(job.recipient.target_country || '').trim() || null,
-        preview_report_id: String(job.recipient.preview_report_id || '').trim() || null,
-        subject: job.rendered.subject,
-        status: 'pending'
-      })));
-
-      // One Resend batch call per request (up to 100 emails) stays inside Resend's per-second rate limit.
-      const results = [];
-      if (jobs.length) {
-        let ids = [];
-        let batchError = '';
-        try {
-          const response = await fetch('https://api.resend.com/emails/batch', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${RESEND_API_KEY}`,
-              'User-Agent': 'Revencast/1.0'
-            },
-            body: JSON.stringify(jobs.map((job) => ({
-              from: FROM_ADDRESS,
-              to: job.email,
-              reply_to: REPLY_TO,
-              subject: job.rendered.subject,
-              html: job.rendered.html,
-              text: job.rendered.text,
-              headers: job.headers
-            })))
-          });
-          const payload = await parseJsonSafe(response);
-          if (response.ok) ids = Array.isArray(payload?.data) ? payload.data : [];
-          else batchError = payload?.message || payload?.error || `resend_${response.status}`;
-        } catch (err) {
-          batchError = err?.message || 'Network error';
-        }
-
-        const sentAt = new Date().toISOString();
-        await Promise.all(jobs.map(async (job, index) => {
-          if (batchError) {
-            await updateTrackingSend(job.trackingId, { status: 'failed', error: batchError });
-            errors.push({ email: job.email, error: batchError });
-            return;
-          }
-          const providerId = ids[index]?.id || null;
-          await updateTrackingSend(job.trackingId, { status: 'sent', provider_email_id: providerId, sent_at: sentAt });
-          await insertTrackingEvent({
-            tracking_id: job.trackingId,
-            event_type: 'sent',
-            firebase_uid: String(job.recipient.firebase_uid || '').trim() || null,
-            email: job.email
-          });
-          results.push({ email: job.email, status: 'sent', email_id: providerId || '', tracking_id: job.trackingId });
-        }));
-      }
-
-      return res.status(200).json({
-        ok: true,
-        template_key: templateKey,
-        sent_count: results.length,
-        error_count: errors.length,
-        skipped_count: skipped.length,
-        results,
-        errors: errors.length > 0 ? errors : undefined,
-        skipped: skipped.length > 0 ? skipped : undefined
-      });
+      return handleEmailAdminAction(action, req.body || {}, res, auth, { apiOrigin: getOrigin(req), resendApiKey: RESEND_API_KEY });
     }
 
     return res.status(400).json({ error: `Unknown action: ${action}` });

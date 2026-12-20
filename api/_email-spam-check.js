@@ -14,7 +14,7 @@
  */
 
 const dns = require('dns').promises;
-const { renderEmail, FROM_ADDRESS, POSTAL_ADDRESS } = require('./_email-templates.js');
+const { renderEmail, renderCustomEmail, FROM_ADDRESS, POSTAL_ADDRESS } = require('./_email-templates.js');
 const { buildUnsubscribe } = require('./_email-compliance.js');
 
 const SENDING_DOMAIN = 'revencast.com';
@@ -431,17 +431,20 @@ async function checkDomain(domain = SENDING_DOMAIN, deps = {}) {
 
 const SAMPLE_RECIPIENT = { email: 'sam@example.com', name: 'Sam', idea_name: 'Dog walking app', target_country: 'UAE', onboarding_credits_remaining: 2 };
 
-/** Renders a template the way a real send would (with unsubscribe link and headers) and checks it. */
+/**
+ * Renders an email the way a real send would (with unsubscribe link and headers) and checks it.
+ * body: { template_key, subject_line, custom_body, recipient } for a template,
+ *       or { template: { subject, preheader, body, reason, ... } } for unsaved editor fields.
+ * ctx.render(body, recipient, renderOpts) can supply the renderer (used for saved editor templates).
+ */
 function checkTemplateEmail(body = {}, ctx = {}) {
   const recipient = body.recipient && body.recipient.email ? body.recipient : SAMPLE_RECIPIENT;
   const unsub = buildUnsubscribe({ apiOrigin: ctx.apiOrigin || 'https://revencast-api.vercel.app', email: recipient.email, trackingId: 'spam-check' });
-  const rendered = (ctx.render || renderEmail)(body.template_key, {
-    recipient,
-    subject: body.subject_line,
-    customBody: body.custom_body,
-    trackingId: 'spam-check',
-    unsubscribeUrl: unsub?.pageUrl,
-  });
+  const opts = { recipient, subject: body.subject_line, customBody: body.custom_body, trackingId: 'spam-check', unsubscribeUrl: unsub?.pageUrl };
+  let rendered;
+  if (ctx.render) rendered = ctx.render(recipient, opts);
+  else if (body.template && typeof body.template === 'object') rendered = renderCustomEmail(body.template, opts);
+  else rendered = renderEmail(body.template_key, opts);
   const report = analyzeEmail({
     subject: rendered.subject,
     html: rendered.html,
@@ -455,6 +458,12 @@ function checkTemplateEmail(body = {}, ctx = {}) {
 
 const ACTIONS = {
   async spam_check(body, _auth, ctx) {
+    if (/^db:/.test(String(body.template_key || '')) && !body.template) {
+      // Saved editor template (required here, not at the top, to keep the modules independent).
+      const { resolveTemplate } = require('./_email-template-store.js');
+      const resolved = await resolveTemplate(body.template_key, { allowDraft: true });
+      return { report: checkTemplateEmail(body, { ...ctx, render: (recipient, opts) => resolved.render(recipient, opts) }) };
+    }
     return { report: checkTemplateEmail(body, ctx) };
   },
   async deliverability_check(_body, _auth, ctx) {
