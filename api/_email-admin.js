@@ -7,9 +7,11 @@
  */
 
 const contacts = require('./_email-contacts.js');
+const spamCheck = require('./_email-spam-check.js');
 
 const ACTIONS = {
   ...contacts.ACTIONS,
+  ...spamCheck.ACTIONS,
 };
 
 const EMAIL_ADMIN_ACTIONS = new Set(Object.keys(ACTIONS));
