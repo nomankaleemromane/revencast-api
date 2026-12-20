@@ -77,7 +77,10 @@ const para = (text) => ({ type: 'p', text });
 const list = (items) => ({ type: 'list', items });
 const action = (label, url) => ({ type: 'link', label, url });
 
-/** Admin-written text: blank line = new paragraph, lines starting with "- " = bullet list. */
+/**
+ * Admin-written text: blank line = new paragraph, lines starting with "- " = bullet list,
+ * and a paragraph that is only a link, [Label](https://...), becomes the email's main link.
+ */
 function blocksFromPlainText(raw, fill) {
   return String(raw || '')
     .replace(/\r\n?/g, '\n')
@@ -86,6 +89,8 @@ function blocksFromPlainText(raw, fill) {
     .filter(Boolean)
     .map((chunk) => {
       const lines = chunk.split('\n').map((line) => line.trim());
+      const solo = lines.length === 1 && lines[0].match(/^\[([^\]]+)\]\((https:\/\/[^\s)]+)\)$/);
+      if (solo) return action(solo[1].replace(/\*\*/g, ''), solo[2]);
       if (lines.every((line) => /^[-*]\s+/.test(line))) return list(lines.map((line) => fill(line.replace(/^[-*]\s+/, ''))));
       return para(fill(lines.join(' ')));
     });
@@ -360,6 +365,76 @@ function renderEmail(key, options = {}) {
   return { key: template.key, subject, html, text, destinationUrl };
 }
 
+/* ---------- templates written in the admin editor (email_templates table) ---------- */
+
+const DEFAULT_REASON = 'You are getting this because you have a Revencast account.';
+const isSiteUrl = (url) => /^https:\/\/(www\.)?revencast\.com(\/|$|\?|#)/i.test(url);
+
+function slugify(value, fallback = 'campaign') {
+  return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 60) || fallback;
+}
+
+/**
+ * Renders a template written in the admin editor.
+ * tpl: { id, name, subject, preheader, body, reason, campaign }. The body is the plain-text format
+ * above, written in full (greeting included). Links to revencast.com get UTM tags and, when sending,
+ * the tracking id for purchase attribution; the sign-off and the unsubscribe footer are added here.
+ * @returns {{ key, subject, html, text }}
+ */
+function renderCustomEmail(tpl = {}, options = {}) {
+  const r = normaliseRecipient(options.recipient);
+  const link = makeLinker({ medium: 'campaign', campaign: slugify(tpl.campaign || tpl.name) }, { trackingId: options.trackingId });
+  const track = (url) => (isSiteUrl(url) ? link(url) : url);
+  const subject = fillPlaceholders(String(options.subject || '').trim() || tpl.subject || '', r).replace(/\s+/g, ' ').trim();
+
+  // Links are tagged before placeholders are filled, so user values can never become links.
+  const tagged = String(tpl.body || '').replace(/\]\((https:\/\/[^\s)]+)\)/g, (_, url) => `](${track(url)})`);
+  const blocks = blocksFromPlainText(tagged, (text) => fillPlaceholders(text, r, v));
+
+  const { html, text } = renderMessage({
+    title: subject,
+    preheader: fillPlaceholders(tpl.preheader || '', r),
+    blocks: blocks.length ? blocks : [para(' ')],
+    footer: {
+      reason: fillPlaceholders(String(tpl.reason || '').trim() || DEFAULT_REASON, r, v),
+      unsubscribeUrl: options.unsubscribeUrl || `${SITE_ORIGIN}/unsubscribe`,
+    },
+  });
+  return { key: tpl.id ? `db:${tpl.id}` : 'draft', subject, html, text };
+}
+
+/** A built-in template as editable plain text, for "start from a built-in template". */
+function builtinAsPlainText(key) {
+  const template = TEMPLATES[parseTemplateKey(key)];
+  const plainLink = (path, params = {}) => {
+    const url = new URL(path, SITE_ORIGIN);
+    Object.entries(params).forEach(([k, val]) => url.searchParams.set(k, val));
+    return url.toString();
+  };
+  // {placeholders} survive v() unchanged, so they come out as placeholders again.
+  const ctx = { firstName: '{name}', idea: '{idea}', ideaDescription: '', country: '{country}', credits: 2, link: plainLink };
+  const toText = (block) => {
+    if (block.type === 'list') return block.items.map((item) => `- ${item}`).join('\n');
+    if (block.type === 'link') return `[${block.label}](${block.url})`;
+    return block.text;
+  };
+  const body = [
+    para('Hi {name},'),
+    ...template.body(ctx),
+    action(template.link.label, plainLink(template.link.path, template.link.params || {})),
+    ...template.after(ctx),
+  ].map(toText).join('\n\n');
+  return {
+    name: template.label,
+    description: template.description,
+    subject: template.defaultSubject,
+    preheader: template.preheader(ctx),
+    body,
+    reason: template.reason(ctx),
+    campaign: template.campaign,
+  };
+}
+
 /* ---------- transactional emails ---------- */
 
 function renderWelcomeEmail({ name, email, credits = 2 } = {}) {
@@ -418,6 +493,10 @@ module.exports = {
   parseTemplateKey,
   listTemplates,
   renderEmail,
+  renderCustomEmail,
+  builtinAsPlainText,
+  slugify,
+  DEFAULT_REASON,
   renderWelcomeEmail,
   renderPurchaseEmail,
   escapeHtml,
