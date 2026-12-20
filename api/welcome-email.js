@@ -15,6 +15,7 @@ const {
   verifyWebhookSignature,
   handleResendEvent
 } = require('./_email-compliance.js');
+const { EMAIL_ADMIN_ACTIONS, handleEmailAdminAction } = require('./_email-admin.js');
 
 function getEnv(name) {
   return String(process.env[name] || '').trim();
@@ -303,7 +304,7 @@ async function handler(req, res) {
     }
 
     // ─── Admin email templates (admin console "Templates" tab) ───
-    if (action === 'list_templates' || action === 'preview_template' || action === 'reengage') {
+    if (action === 'list_templates' || action === 'preview_template' || action === 'reengage' || EMAIL_ADMIN_ACTIONS.has(action)) {
       const adminEmails = new Set([
         'nomanromane@gmail.com',
         'armaan2004ahmed@gmail.com',
@@ -311,6 +312,11 @@ async function handler(req, res) {
       const adminEmail = String(auth.email || '').trim().toLowerCase();
       if (!adminEmails.has(adminEmail)) {
         return res.status(403).json({ error: 'Only admins can use email templates' });
+      }
+
+      // Contacts, tags and the other email tools (api/_email-admin.js).
+      if (EMAIL_ADMIN_ACTIONS.has(action)) {
+        return handleEmailAdminAction(action, req.body || {}, res, auth, { apiOrigin: getOrigin(req), resendApiKey: RESEND_API_KEY });
       }
 
       if (action === 'list_templates') {
