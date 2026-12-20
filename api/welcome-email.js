@@ -11,7 +11,7 @@ const {
   verifyWebhookSignature,
   handleResendEvent
 } = require('./_email-compliance.js');
-const { EMAIL_ADMIN_ACTIONS, handleEmailAdminAction } = require('./_email-admin.js');
+const { EMAIL_ADMIN_ACTIONS, handleEmailAdminAction, handleQueueRequest } = require('./_email-admin.js');
 
 function getEnv(name) {
   return String(process.env[name] || '').trim();
@@ -236,9 +236,11 @@ async function handler(req, res) {
     }
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
-    // Public routes (no sign-in): Resend webhooks, one-click unsubscribe, and the website's unsubscribe page.
+    // Public routes (no sign-in): Resend webhooks, one-click unsubscribe, the website's unsubscribe page,
+    // and the campaign queue run by pg_cron (checked with the x-email-queue-secret header).
     // The webhook check must run before anything reads req.body, so the raw body is still available.
     if (req.headers['svix-id']) return handleResendWebhook(req, res);
+    if (String(req.query?.a || '') === 'run_queue') return handleQueueRequest(req, res, { apiOrigin: getOrigin(req) });
     if (isUnsubscribeUrl) return handleOneClickUnsubscribe(req, res);
     const publicAction = String(req.body?.action || '').trim();
     if (publicAction === 'unsubscribe' || publicAction === 'resubscribe') return handleUnsubscribePage(req, res, publicAction);

@@ -9,11 +9,13 @@
 const contacts = require('./_email-contacts.js');
 const spamCheck = require('./_email-spam-check.js');
 const templateStore = require('./_email-template-store.js');
+const campaigns = require('./_email-campaigns.js');
 
 const ACTIONS = {
   ...contacts.ACTIONS,
   ...spamCheck.ACTIONS,
   ...templateStore.ACTIONS,
+  ...campaigns.ACTIONS,
 };
 
 const EMAIL_ADMIN_ACTIONS = new Set(Object.keys(ACTIONS));
@@ -28,4 +30,4 @@ async function handleEmailAdminAction(action, body, res, auth, ctx = {}) {
   }
 }
 
-module.exports = { EMAIL_ADMIN_ACTIONS, handleEmailAdminAction, ACTIONS };
+module.exports = { EMAIL_ADMIN_ACTIONS, handleEmailAdminAction, handleQueueRequest: campaigns.handleQueueRequest, ACTIONS };
