@@ -202,6 +202,9 @@ async function handler(req, res) {
   const auth = await authorizeRequest(req, res);
   if (!auth || !auth.ok) return;
 
+  const { useRunPassCall } = await import('./_run-pass.js');
+  if (!(await useRunPassCall(req, res, auth, 'search'))) return;
+
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }

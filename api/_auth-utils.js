@@ -50,7 +50,7 @@ export async function deleteFirebaseAuthUser(uid) {
 
 export function setCors(res, methods = 'GET, POST, OPTIONS') {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-License-Key, X-Internal-Secret');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-License-Key, X-Internal-Secret, X-Run-Id');
   res.setHeader('Access-Control-Allow-Methods', methods);
 }
 

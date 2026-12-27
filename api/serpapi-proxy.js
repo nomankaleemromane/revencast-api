@@ -1,4 +1,5 @@
 import { authorizeRequest, setCors } from './_auth-utils.js';
+import { useRunPassCall } from './_run-pass.js';
 
 const DEBUG_LOGS = String(process.env.APP_DEBUG_LOGS || '').toLowerCase() === 'true' || process.env.APP_DEBUG_LOGS === '1';
 
@@ -14,6 +15,7 @@ export default async function handler(req, res) {
   }
   const auth = await authorizeRequest(req, res);
   if (!auth || !auth.ok) return;
+  if (!(await useRunPassCall(req, res, auth, 'search'))) return;
 
   const apiKeys = [
     process.env.SERPAPI_KEY,

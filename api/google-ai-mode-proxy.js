@@ -32,6 +32,9 @@ async function handler(req, res) {
   const auth = await authorizeRequest(req, res);
   if (!auth || !auth.ok) return;
 
+  const { useRunPassCall } = await import('./_run-pass.js');
+  if (!(await useRunPassCall(req, res, auth, 'search'))) return;
+
   const apiKeys = [process.env.SERPAPI_KEY, process.env.SERPAPI_KEY_2, process.env.SERPAPI_KEY_3, process.env.SERPAPI_KEY_4].filter(Boolean);
   if (apiKeys.length === 0) {
     return res.status(500).json({ error: 'No SerpAPI keys configured' });

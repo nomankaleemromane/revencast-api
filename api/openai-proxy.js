@@ -17,6 +17,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { jsonrepair } from 'jsonrepair';
 import { authorizeRequest, setCors } from './_auth-utils.js';
+import { useRunPassCall, useReportChatCall } from './_run-pass.js';
 
 const DEBUG_LOGS = String(process.env.APP_DEBUG_LOGS || '').toLowerCase() === 'true' || process.env.APP_DEBUG_LOGS === '1';
 
@@ -95,6 +96,16 @@ export default async function handler(req, res) {
   if (!auth || !auth.ok) return;
 
   const body = req.body || {};
+
+  // Paid calls need credit: report and trends calls use the run pass that was started
+  // with a credit; chat calls are counted per report the user owns.
+  const isResponsesCall = body.api === 'responses' || (!!body.input && !body.messages);
+  const creditTask = resolveTask(body, isResponsesCall);
+  const allowed = creditTask === 'chat'
+    ? await useReportChatCall(auth, res, body.report_id)
+    : await useRunPassCall(req, res, auth, 'ai');
+  if (!allowed) return;
+
   // Claude when its key is set; OpenAI until then (or when AI_PROVIDER=openai), so a
   // deploy before the key is added keeps working.
   const provider = String(
