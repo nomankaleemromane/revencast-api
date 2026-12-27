@@ -235,6 +235,24 @@ async function getUserAccount(supabaseUrl, serviceKey, uid) {
   return Array.isArray(payload) ? payload[0] : null;
 }
 
+const RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function readRunId(value) {
+  const id = String(value || '').trim();
+  return RUN_ID_RE.test(id) ? id : '';
+}
+
+async function patchRunPass(supabaseUrl, serviceKey, runId, uid, fields) {
+  await fetch(
+    `${supabaseUrl.replace(/\/+$/, '')}/rest/v1/report_run_passes?id=eq.${encodeURIComponent(runId)}&firebase_uid=eq.${encodeURIComponent(uid)}`,
+    {
+      method: 'PATCH',
+      headers: supabaseHeaders(serviceKey),
+      body: JSON.stringify(fields)
+    }
+  ).catch(() => null);
+}
+
 async function getCreditTransactions(supabaseUrl, serviceKey, uid, limit = 10) {
   const safeLimit = Math.max(1, Math.min(25, Math.floor(Number(limit) || 10)));
   const response = await fetch(
@@ -914,6 +932,28 @@ async function handler(req, res) {
         forum_raw: req.body?.forum_raw ?? null,
         references_json: req.body?.references ?? null
     };
+      // A full report can only be saved by the run that used a credit for it, once.
+      const runId = readRunId(req.body?.run_id);
+      if (auth.mode !== 'internal') {
+        if (!runId) {
+          return res.status(402).json({ error: 'run_required', details: 'Start a report run first. Each report run uses one credit.' });
+        }
+        let claimed;
+        try {
+          claimed = await rpc(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, 'complete_report_run', {
+            p_run_id: runId,
+            p_firebase_uid: auth.uid
+          });
+        } catch (err) {
+          logError('RPC complete_report_run error:', err?.message || err);
+          return res.status(503).json({ error: 'Credit system error', details: 'Could not check the report run.' });
+        }
+        const claimOutcome = Array.isArray(claimed) ? claimed[0] : claimed;
+        if (!claimOutcome?.ok) {
+          return res.status(402).json({ error: 'run_not_valid', details: 'This report run has ended or was already saved.' });
+        }
+      }
+
       const insertReport = async (dataRow) => {
         const response = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/reports`, {
           method: 'POST',
@@ -947,6 +987,8 @@ async function handler(req, res) {
       }
       if (!response.ok) {
         logError('Supabase create_report failed:', response.status, payload);
+        // Reopen the run so the credit can be given back.
+        if (runId) await patchRunPass(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, runId, auth.uid, { completed_at: null });
         return res.status(500).json({
           error: 'Failed to create report',
           details: payload?.message || payload?.error || `supabase_${response.status}`
@@ -958,6 +1000,7 @@ async function handler(req, res) {
       if (!report_id) {
         return res.status(500).json({ error: 'Report created but id missing' });
       }
+      if (runId) await patchRunPass(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, runId, auth.uid, { report_id: String(report_id) });
       return res.status(200).json({ report_id });
     }
 
@@ -1052,6 +1095,14 @@ async function handler(req, res) {
     if (action === 'claim_free_preview') {
       try {
         const preview = await claimFreePreview(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, auth, req.body || {});
+        if (preview.allowed) {
+          // A small pass for the preview's AI and search calls (no credit is used).
+          const started = await rpc(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, 'start_preview_run', {
+            p_firebase_uid: auth.uid
+          });
+          const outcome = Array.isArray(started) ? started[0] : started;
+          preview.run_id = outcome?.run_id || null;
+        }
         const status = preview.allowed ? 200 : 409;
         return res.status(status).json({ preview });
       } catch (err) {
@@ -1127,6 +1178,57 @@ async function handler(req, res) {
         ok: true,
         credits_balance: Number(outcome?.credits_balance || 0),
         transaction_id: outcome?.transaction_id || null
+      });
+    }
+
+    if (action === 'start_report_run') {
+      await ensureUserAccount(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, auth, req.body || {});
+      let started;
+      try {
+        started = await rpc(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, 'start_report_run', {
+          p_firebase_uid: auth.uid,
+          p_metadata: {
+            idea_name: String(req.body?.idea_name || '').trim().slice(0, 120),
+            target_country: String(req.body?.target_country || '').trim().slice(0, 120)
+          }
+        });
+      } catch (err) {
+        logError('RPC start_report_run error:', err?.message || err);
+        return res.status(503).json({ error: 'Credit system error', details: 'Could not start the report run.' });
+      }
+      const outcome = Array.isArray(started) ? started[0] : started;
+      if (!outcome?.ok || !outcome?.run_id) {
+        return res.status(402).json({
+          error: 'No credits available',
+          credits_balance: Number(outcome?.result_balance || 0)
+        });
+      }
+      return res.status(200).json({
+        ok: true,
+        run_id: outcome.run_id,
+        credits_balance: Number(outcome?.result_balance || 0),
+        transaction_id: outcome?.transaction_id || null
+      });
+    }
+
+    if (action === 'refund_report_run') {
+      const runId = readRunId(req.body?.run_id);
+      if (!runId) return res.status(400).json({ error: 'run_id is required' });
+      let refunded;
+      try {
+        refunded = await rpc(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, 'refund_report_run', {
+          p_run_id: runId,
+          p_firebase_uid: auth.uid
+        });
+      } catch (err) {
+        logError('RPC refund_report_run error:', err?.message || err);
+        return res.status(503).json({ error: 'Credit system error', details: 'Could not give the credit back.' });
+      }
+      const outcome = Array.isArray(refunded) ? refunded[0] : refunded;
+      return res.status(200).json({
+        ok: Boolean(outcome?.ok),
+        reason: outcome?.reason || '',
+        credits_balance: Number(outcome?.result_balance || 0)
       });
     }
 
