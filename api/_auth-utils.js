@@ -11,7 +11,7 @@ function getBearerToken(req) {
   return trimmed.slice(7).trim();
 }
 
-function getFirebaseAuthClient() {
+export function getFirebaseAuthClient() {
   if (firebaseAuthClient) {
     return firebaseAuthClient;
   }
