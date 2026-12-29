@@ -4,6 +4,8 @@
 // Vercel may execute `/api/*.js` as CommonJS unless the project is configured as ESM.
 // We use dynamic `import()` to load shared helpers in both ESM and CJS deployments.
 
+const { getStaffContext, can, permissionForAdminAction } = require('./_staff.js');
+
 const DEBUG_LOGS =
   String(process.env.APP_DEBUG_LOGS || '').toLowerCase() === 'true' ||
   process.env.APP_DEBUG_LOGS === '1';
@@ -326,11 +328,21 @@ function parseMetadata(value) {
   }
 }
 
-function isAdminEmail(email) {
-  return new Set([
-    'nomanromane@gmail.com',
-    'armaan2004ahmed@gmail.com'
-  ]).has(String(email || '').trim().toLowerCase());
+
+const LEAD_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** Owner (staff email) and follow-up date for a lead or contact message, when sent. */
+function leadFollowUpPatch(body = {}) {
+  const patch = {};
+  if (body.assigned_to !== undefined) {
+    const owner = String(body.assigned_to || '').trim().toLowerCase();
+    patch.assigned_to = owner && LEAD_EMAIL_RE.test(owner) ? owner : null;
+  }
+  if (body.follow_up_on !== undefined) {
+    const day = String(body.follow_up_on || '').trim();
+    patch.follow_up_on = /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : null;
+  }
+  return patch;
 }
 
 function dateOnlyIso(value) {
@@ -1384,7 +1396,17 @@ async function handler(req, res) {
     }
 
     if (String(action || '').startsWith('admin_')) {
-      if (!isAdminEmail(auth?.email)) {
+      // Staff list + role permissions (api/_staff.js). Actions without a mapped permission are owner-only.
+      let staffCtx;
+      try {
+        staffCtx = await getStaffContext(auth);
+      } catch (err) {
+        logError('Staff check failed:', err?.message || err);
+        return res.status(500).json({ error: 'Could not check staff access' });
+      }
+      const needed = permissionForAdminAction(action);
+      const allowed = staffCtx.isStaff && (needed ? can(staffCtx, needed) : staffCtx.isOwner);
+      if (!allowed) {
         return res.status(403).json({ error: 'Forbidden' });
       }
 
@@ -1810,8 +1832,13 @@ async function handler(req, res) {
         const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.floor(limitRaw))) : 50;
         const offset = Number.isFinite(offsetRaw) ? Math.max(0, Math.floor(offsetRaw)) : 0;
 
-        const submissions = await fetchSupabaseRows(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, 'contact_submissions', {
-          select: 'id,full_name,email,company,message,status,page_url,user_agent,created_at',
+        const contactSelect = 'id,full_name,email,company,message,status,page_url,user_agent,created_at';
+        const submissions = await fetchSupabaseRowsWithFallback(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, 'contact_submissions', {
+          select: `${contactSelect},internal_notes,assigned_to,follow_up_on`,
+          order: 'created_at.desc',
+          limit: '5000'
+        }, {
+          select: contactSelect,
           order: 'created_at.desc',
           limit: '5000'
         });
@@ -1979,8 +2006,13 @@ async function handler(req, res) {
         const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.floor(limitRaw))) : 50;
         const offset = Number.isFinite(offsetRaw) ? Math.max(0, Math.floor(offsetRaw)) : 0;
 
-        const all = await fetchSupabaseRows(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, 'agent_requests', {
-          select: 'id,full_name,email,company,website,phone,industry,agents,tools_used,needs,timeline,budget_range,source_agent,page_url,status,internal_notes,created_at,updated_at',
+        const leadSelect = 'id,full_name,email,company,website,phone,industry,agents,tools_used,needs,timeline,budget_range,source_agent,page_url,status,internal_notes,created_at,updated_at';
+        const all = await fetchSupabaseRowsWithFallback(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, 'agent_requests', {
+          select: `${leadSelect},assigned_to,follow_up_on`,
+          order: 'created_at.desc',
+          limit: '5000'
+        }, {
+          select: leadSelect,
           order: 'created_at.desc',
           limit: '5000'
         });
@@ -1991,8 +2023,9 @@ async function handler(req, res) {
         }, {});
         const rows = all.filter((item) => {
           if (statusFilter && String(item?.status || '').toLowerCase() !== statusFilter) return false;
+          if (req.body?.mine && String(item?.assigned_to || '').toLowerCase() !== String(auth?.email || '').toLowerCase()) return false;
           if (!q) return true;
-          return [item?.full_name, item?.email, item?.company, item?.industry, item?.needs, item?.tools_used, ...(Array.isArray(item?.agents) ? item.agents : [])]
+          return [item?.full_name, item?.email, item?.company, item?.industry, item?.needs, item?.tools_used, item?.assigned_to, ...(Array.isArray(item?.agents) ? item.agents : [])]
             .some((value) => String(value || '').toLowerCase().includes(q));
         });
         const paged = rows.slice(offset, offset + limit);
@@ -2012,6 +2045,7 @@ async function handler(req, res) {
         if (req.body?.internal_notes !== undefined) {
           patch.internal_notes = String(req.body.internal_notes || '').slice(0, 5000) || null;
         }
+        Object.assign(patch, leadFollowUpPatch(req.body));
         const resp = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/agent_requests?id=eq.${encodeURIComponent(id)}`, {
           method: 'PATCH',
           headers: { ...supabaseHeaders(SUPABASE_SERVICE_ROLE_KEY, 'return=representation') },
@@ -2037,6 +2071,62 @@ async function handler(req, res) {
         const payload = await parseJsonSafe(resp);
         if (!resp.ok) return res.status(500).json({ error: payload?.message || payload?.error || 'Failed to update contact status' });
         return res.status(200).json({ ok: true, submission: Array.isArray(payload) ? payload[0] : payload });
+      }
+
+      // ---- Contact message: status, notes, owner and follow-up date ----
+      if (action === 'admin_update_contact') {
+        const id = String(req.body?.id || '').trim();
+        if (!id) return res.status(400).json({ error: 'id is required' });
+        const patch = {};
+        if (req.body?.status !== undefined) {
+          const status = String(req.body.status || '').trim();
+          if (!['new', 'replied', 'archived'].includes(status)) return res.status(400).json({ error: 'status must be one of: new, replied, archived' });
+          patch.status = status;
+        }
+        if (req.body?.internal_notes !== undefined) patch.internal_notes = String(req.body.internal_notes || '').slice(0, 5000) || null;
+        Object.assign(patch, leadFollowUpPatch(req.body));
+        if (!Object.keys(patch).length) return res.status(400).json({ error: 'Nothing to change' });
+        const resp = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/contact_submissions?id=eq.${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { ...supabaseHeaders(SUPABASE_SERVICE_ROLE_KEY, 'return=representation') },
+          body: JSON.stringify(patch)
+        });
+        const payload = await parseJsonSafe(resp);
+        if (!resp.ok) return res.status(500).json({ error: payload?.message || payload?.error || 'Failed to update message' });
+        return res.status(200).json({ ok: true, submission: Array.isArray(payload) ? payload[0] : payload });
+      }
+
+      // ---- Follow-ups due today or earlier (agent requests + contact messages) ----
+      if (action === 'admin_followups_due') {
+        const today = new Date().toISOString().slice(0, 10);
+        const mine = Boolean(req.body?.mine);
+        const me = String(auth?.email || '').toLowerCase();
+        try {
+          const [leadRows, contactRows] = await Promise.all([
+            fetchSupabaseRows(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, 'agent_requests', {
+              select: 'id,full_name,email,company,status,assigned_to,follow_up_on',
+              follow_up_on: `lte.${today}`,
+              status: 'not.in.(won,lost,archived)',
+              order: 'follow_up_on.asc',
+              limit: '200'
+            }),
+            fetchSupabaseRows(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, 'contact_submissions', {
+              select: 'id,full_name,email,company,status,assigned_to,follow_up_on',
+              follow_up_on: `lte.${today}`,
+              status: 'neq.archived',
+              order: 'follow_up_on.asc',
+              limit: '200'
+            })
+          ]);
+          const items = [
+            ...leadRows.map((r) => ({ ...r, kind: 'agent_request' })),
+            ...contactRows.map((r) => ({ ...r, kind: 'contact' }))
+          ].filter((r) => !mine || String(r.assigned_to || '').toLowerCase() === me)
+            .sort((a, b) => String(a.follow_up_on).localeCompare(String(b.follow_up_on)));
+          return res.status(200).json({ followups: items, today });
+        } catch (err) {
+          return res.status(200).json({ followups: [], today, unavailable: true, details: err?.message || '' });
+        }
       }
 
       if (action === 'admin_resolve_error') {

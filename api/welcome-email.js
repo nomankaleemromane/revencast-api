@@ -12,6 +12,8 @@ const {
   handleResendEvent
 } = require('./_email-compliance.js');
 const { EMAIL_ADMIN_ACTIONS, handleEmailAdminAction, handleQueueRequest } = require('./_email-admin.js');
+const staff = require('./_staff.js');
+const mail = require('./_mail.js');
 
 function getEnv(name) {
   return String(process.env[name] || '').trim();
@@ -224,7 +226,8 @@ async function handleResendWebhook(req, res) {
 }
 
 async function handler(req, res) {
-  const { authorizeRequest, setCors } = await import('./_auth-utils.js');
+  const authUtils = await import('./_auth-utils.js');
+  const { authorizeRequest, setCors } = authUtils;
   setCors(res, 'GET, POST, OPTIONS');
 
   try {
@@ -241,6 +244,8 @@ async function handler(req, res) {
     // The webhook check must run before anything reads req.body, so the raw body is still available.
     if (req.headers['svix-id']) return handleResendWebhook(req, res);
     if (String(req.query?.a || '') === 'run_queue') return handleQueueRequest(req, res, { apiOrigin: getOrigin(req) });
+    // Team inbox: the mail forwarding service posts incoming email here (checked with MAIL_INBOUND_SECRET).
+    if (String(req.query?.a || '') === 'inbound_mail') return mail.handleInbound(req, res);
     if (isUnsubscribeUrl) return handleOneClickUnsubscribe(req, res);
     const publicAction = String(req.body?.action || '').trim();
     if (publicAction === 'unsubscribe' || publicAction === 'resubscribe') return handleUnsubscribePage(req, res, publicAction);
@@ -267,15 +272,35 @@ async function handler(req, res) {
       return res.status(200).json({ ok: true, skipped: true, reason: 'Welcome email sending disabled on this endpoint' });
     }
 
+    // ─── Staff, roles and team inbox: api/_staff.js and api/_mail.js ───
+    if (staff.STAFF_ACTIONS.has(action) || mail.MAIL_ACTIONS.has(action)) {
+      try {
+        const ctx = await staff.getStaffContext(auth);
+        let result;
+        if (staff.STAFF_ACTIONS.has(action)) {
+          const def = staff.ACTIONS[action];
+          if (!def.open) staff.requirePermission(ctx, def.permission);
+          result = await def.run(req.body || {}, ctx, { firebase: authUtils });
+        } else {
+          result = await mail.handleMailAction(action, req.body || {}, ctx);
+        }
+        return res.status(200).json({ ok: true, ...result });
+      } catch (err) {
+        const status = Number(err?.status) >= 400 && Number(err?.status) < 600 ? Number(err.status) : 500;
+        return res.status(status).json({ error: err?.message || 'Request failed' });
+      }
+    }
+
     // ─── Admin email tools (templates, editor, contacts, spam check): api/_email-admin.js ───
     if (EMAIL_ADMIN_ACTIONS.has(action)) {
-      const adminEmails = new Set([
-        'nomanromane@gmail.com',
-        'armaan2004ahmed@gmail.com',
-      ]);
-      const adminEmail = String(auth.email || '').trim().toLowerCase();
-      if (!adminEmails.has(adminEmail)) {
-        return res.status(403).json({ error: 'Only admins can use email templates' });
+      let ctx;
+      try {
+        ctx = await staff.getStaffContext(auth);
+      } catch {
+        return res.status(500).json({ error: 'Could not check staff access' });
+      }
+      if (!staff.can(ctx, 'email_marketing')) {
+        return res.status(403).json({ error: 'You do not have access to email marketing' });
       }
 
       return handleEmailAdminAction(action, req.body || {}, res, auth, { apiOrigin: getOrigin(req), resendApiKey: RESEND_API_KEY });
